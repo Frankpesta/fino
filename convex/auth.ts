@@ -1,6 +1,5 @@
 import { ConvexCredentials } from "@convex-dev/auth/providers/ConvexCredentials";
 import { convexAuth, createAccount, retrieveAccount } from "@convex-dev/auth/server";
-import { Scrypt } from "lucia";
 import { internal } from "./_generated/api";
 import type { MutationCtx } from "./_generated/server";
 import type { Doc } from "./_generated/dataModel";
@@ -11,6 +10,18 @@ import { getReferralCommissionRateDefault } from "./model/settings";
 import { decryptTotpSecret } from "./model/secrets";
 
 const MIN_PASSWORD_LENGTH = 8;
+
+// "<salt>:<key>" as produced by convex/passwordHashing.ts.
+const PASSWORD_HASH_PATTERN = /^[0-9a-f]{32}:[0-9a-f]{128}$/;
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
 
 // A custom credentials provider instead of the stock `Password` provider --
 // needed to insert a 2FA challenge into the signIn flow, which Password's
@@ -44,9 +55,13 @@ const credentialsProvider = ConvexCredentials({
       }
 
       const ref = typeof params.ref === "string" ? params.ref : undefined;
+      const secret: string = await ctx.runAction(
+        internal.passwordHashing.derivePasswordHashInternal,
+        { password },
+      );
       const { user } = await createAccount(ctx, {
         provider: "password",
-        account: { id: email, secret: password },
+        account: { id: email, secret },
         profile: { email, ...(ref ? { ref } : {}) },
       });
       return { userId: user._id };
@@ -55,24 +70,38 @@ const credentialsProvider = ConvexCredentials({
     if (flow === "signIn") {
       if (!password) throw new Error("Missing `password` param for `signIn` flow");
 
-      // retrieveAccount returns null if the account doesn't exist, but
-      // *throws* if it exists and the secret is wrong ("InvalidSecret") or
-      // this account has failed too many times recently
+      const salt: string | null = await ctx.runQuery(internal.profile.getPasswordSaltInternal, {
+        email,
+      });
+      if (salt === null) throw new Error("Invalid credentials");
+      const secret: string = await ctx.runAction(
+        internal.passwordHashing.derivePasswordHashInternal,
+        { password, salt },
+      );
+
+      // retrieveAccount *throws* if the account doesn't exist
+      // ("InvalidAccountId"), the secret is wrong ("InvalidSecret") or this
+      // account has failed too many times recently
       // ("TooManyFailedAttempts", enforced by Convex Auth itself --
       // authRateLimits, 10/hour token bucket, no code of ours involved).
+      // Anything else is a server fault and must not be reported as a wrong
+      // password -- that sends users off to reset a password that's fine.
       let retrieved;
       try {
         retrieved = await retrieveAccount(ctx, {
           provider: "password",
-          account: { id: email, secret: password },
+          account: { id: email, secret },
         });
       } catch (err) {
-        if (err instanceof Error && err.message === "TooManyFailedAttempts") {
+        const reason = err instanceof Error ? err.message : "";
+        if (reason === "TooManyFailedAttempts") {
           throw new Error("Too many failed attempts. Try again later.");
         }
-        retrieved = null;
+        if (reason === "InvalidSecret" || reason === "InvalidAccountId") {
+          throw new Error("Invalid credentials");
+        }
+        throw err;
       }
-      if (!retrieved) throw new Error("Invalid credentials");
 
       // retrieveAccount types `user` as a generic doc since the library
       // can't see our schema at its own compile time -- same reasoning as
@@ -116,16 +145,21 @@ const credentialsProvider = ConvexCredentials({
 
     throw new Error('Missing `flow` param, it must be one of "signUp" or "signIn"');
   },
-  // Same Scrypt-based hashing Password() uses by default (confirmed via its
-  // source) -- ConvexCredentials has no built-in default, so dropping
-  // Password() means supplying this ourselves or every account would fail
-  // to hash/verify at all.
+  // These run inside Convex Auth's `auth:store` mutation (1s limit), so they
+  // must stay cheap: the `secret` every caller passes to createAccount /
+  // retrieveAccount / modifyAccountCredentials is NOT a plaintext password
+  // but a hash already derived by convex/passwordHashing.ts. Never forward a
+  // client-supplied value as `secret` directly -- that would let a stored
+  // hash be used as a password.
   crypto: {
-    async hashSecret(password) {
-      return await new Scrypt().hash(password);
+    async hashSecret(derivedHash) {
+      if (!PASSWORD_HASH_PATTERN.test(derivedHash)) {
+        throw new Error("Expected a derived password hash");
+      }
+      return derivedHash;
     },
-    async verifySecret(password, hash) {
-      return await new Scrypt().verify(hash, password);
+    async verifySecret(derivedHash, storedHash) {
+      return PASSWORD_HASH_PATTERN.test(derivedHash) && constantTimeEqual(derivedHash, storedHash);
     },
   },
 });

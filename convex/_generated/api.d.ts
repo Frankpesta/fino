@@ -29,6 +29,7 @@ import type * as model_email from "../model/email.js";
 import type * as model_exchangeRates from "../model/exchangeRates.js";
 import type * as model_secrets from "../model/secrets.js";
 import type * as model_settings from "../model/settings.js";
+import type * as passwordHashing from "../passwordHashing.js";
 import type * as passwordReset from "../passwordReset.js";
 import type * as passwordResetActions from "../passwordResetActions.js";
 import type * as platformSettings from "../platformSettings.js";
@@ -70,6 +71,7 @@ declare const fullApi: ApiFromModules<{
   "model/exchangeRates": typeof model_exchangeRates;
   "model/secrets": typeof model_secrets;
   "model/settings": typeof model_settings;
+  passwordHashing: typeof passwordHashing;
   passwordReset: typeof passwordReset;
   passwordResetActions: typeof passwordResetActions;
   platformSettings: typeof platformSettings;

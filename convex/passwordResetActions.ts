@@ -1,11 +1,11 @@
 "use node";
 
-// modifyAccountCredentials/invalidateSessions need the full Node runtime --
-// same reasoning as convex/profileActions.ts.
+// Password hashing needs Node's native scrypt -- see convex/passwordHashing.ts.
 import { v } from "convex/values";
 import { modifyAccountCredentials, invalidateSessions } from "@convex-dev/auth/server";
 import { action } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { derivePasswordHash } from "./passwordHashing";
 
 export const confirmReset = action({
   args: { email: v.string(), code: v.string(), newPassword: v.string() },
@@ -14,6 +14,9 @@ export const confirmReset = action({
       throw new Error("New password must be at least 8 characters");
     }
 
+    // Before consuming the code, so a hashing failure doesn't burn it.
+    const secret = await derivePasswordHash(args.newPassword);
+
     const { userId, email } = await ctx.runMutation(
       internal.passwordReset.validateAndConsumeResetCodeInternal,
       { email: args.email, code: args.code },
@@ -21,7 +24,7 @@ export const confirmReset = action({
 
     await modifyAccountCredentials(ctx, {
       provider: "password",
-      account: { id: email, secret: args.newPassword },
+      account: { id: email, secret },
     });
 
     // Unlike an authenticated password change, there's no "current session"

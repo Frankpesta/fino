@@ -124,6 +124,22 @@ export const getUserInternal = internalQuery({
   },
 });
 
+// Only the salt, so the password hash itself never leaves the database. See
+// convex/passwordHashing.ts for why hashing happens outside Convex Auth.
+export const getPasswordSaltInternal = internalQuery({
+  args: { email: v.string() },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, args) => {
+    const account = await ctx.db
+      .query("authAccounts")
+      .withIndex("providerAndAccountId", (q) =>
+        q.eq("provider", "password").eq("providerAccountId", args.email),
+      )
+      .unique();
+    return account?.secret?.split(":")[0] || null;
+  },
+});
+
 export const listSessionIdsInternal = internalQuery({
   args: { userId: v.id("users") },
   handler: async (ctx, args) => {

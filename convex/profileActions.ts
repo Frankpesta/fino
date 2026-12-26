@@ -1,8 +1,7 @@
 "use node";
 
-// Password hashing (Scrypt via Password.js's `lucia` dependency) and the
-// Convex Auth account/session helpers below require the full Node runtime,
-// not the default V8 isolate -- hence this file is separate from
+// Password hashing uses Node's native scrypt (see convex/passwordHashing.ts),
+// which isn't available in the default V8 isolate -- hence this file is separate from
 // convex/profile.ts and marked "use node". Files with that directive may
 // only export `action`s, never `query`/`mutation` (Convex restriction),
 // which is why the plain db reads/writes these actions need are split out
@@ -18,6 +17,7 @@ import {
 } from "@convex-dev/auth/server";
 import { action } from "./_generated/server";
 import { internal } from "./_generated/api";
+import { derivePasswordHash } from "./passwordHashing";
 
 export const changePassword = action({
   args: { currentPassword: v.string(), newPassword: v.string() },
@@ -32,24 +32,33 @@ export const changePassword = action({
     const user = await ctx.runQuery(internal.profile.getUserInternal, { userId });
     if (!user) throw new Error("User not found");
 
-    // retrieveAccount returns null if the account doesn't exist at all, but
-    // *throws* (e.g. an "InvalidSecret" error) when the account exists and
-    // the secret just doesn't match -- both cases mean "incorrect password"
-    // from this caller's perspective.
-    let retrieved;
+    const salt = await ctx.runQuery(internal.profile.getPasswordSaltInternal, {
+      email: user.email,
+    });
+    if (salt === null) throw new Error("Current password is incorrect");
+
+    // retrieveAccount *throws* when the account doesn't exist or the secret
+    // doesn't match -- both mean "incorrect password" from this caller's
+    // perspective. Anything else is a server fault and is rethrown as is.
     try {
-      retrieved = await retrieveAccount(ctx, {
+      await retrieveAccount(ctx, {
         provider: "password",
-        account: { id: user.email, secret: args.currentPassword },
+        account: { id: user.email, secret: await derivePasswordHash(args.currentPassword, salt) },
       });
-    } catch {
-      retrieved = null;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : "";
+      if (reason === "TooManyFailedAttempts") {
+        throw new Error("Too many failed attempts. Try again later.");
+      }
+      if (reason === "InvalidSecret" || reason === "InvalidAccountId") {
+        throw new Error("Current password is incorrect");
+      }
+      throw err;
     }
-    if (!retrieved) throw new Error("Current password is incorrect");
 
     await modifyAccountCredentials(ctx, {
       provider: "password",
-      account: { id: user.email, secret: args.newPassword },
+      account: { id: user.email, secret: await derivePasswordHash(args.newPassword) },
     });
 
     // Log out every other session on a password change -- standard security
